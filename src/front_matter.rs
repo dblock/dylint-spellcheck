@@ -187,23 +187,53 @@ fn is_string(value: &str, style: ScalarStyle, tag: Option<&Tag>) -> bool {
     style != ScalarStyle::Plain || (!value.is_empty() && !NON_STRING.is_match(value))
 }
 
+// Finds where the content of a scalar starts within its parser span.
+fn content_start(yaml: &str, range: Range<usize>, style: ScalarStyle) -> usize {
+    let mut start = range.start;
+    let end = range.end;
+    // The span includes the anchor and tag, which precede the content and may be followed by
+    // comments when the content starts on a later line.
+    let mut properties = false;
+    loop {
+        let rest = &yaml[start..end];
+        let skipped = if rest.starts_with(['&', '!']) {
+            properties = true;
+            rest.find(char::is_whitespace)
+        } else if properties && rest.starts_with('#') {
+            rest.find('\n')
+        } else if properties && rest.starts_with(char::is_whitespace) {
+            Some(rest.len() - rest.trim_start().len())
+        } else {
+            break;
+        };
+        start += skipped.unwrap_or(rest.len());
+    }
+    match style {
+        ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted => {
+            start += 1;
+        }
+        ScalarStyle::Literal | ScalarStyle::Folded => {
+            // The span starts at the `|` or `>` indicator; the content follows its header line.
+            start = yaml[start..end]
+                .find('\n')
+                .map_or(end, |newline| start + newline + 1);
+        }
+        _ => {}
+    }
+    start
+}
+
 fn scalar_prose(
     yaml: &str,
     range: Range<usize>,
     style: ScalarStyle,
     decoded: &str,
 ) -> Result<Prose, String> {
-    let mut start = range.start;
     let end = range.end;
     if decoded.trim().is_empty() {
         return Ok(Prose::default());
     }
-    match style {
-        ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted => {
-            start += 1;
-        }
-        _ => {}
-    }
+    let start = content_start(yaml, range, style);
     let mut prose = Prose::default();
     let mut cursor = start;
     while cursor < end {
@@ -478,6 +508,28 @@ mod tests {
         assert!(!prose.text.contains("example"));
         assert!(prose.text.contains("visibleword"));
         assert!(prose.text.contains("bodyword"));
+    }
+
+    #[test]
+    fn maps_scalars_after_anchors_tags_and_block_headers_to_exact_bytes() {
+        let source = "---\nplain: &anchor !!str plainword\nquoted: !!str 'quotedword'\nliteral: !!str |- # note\n  literalword\nfolded: &mark >\n  foldedword\nlater: !!str # note\n  laterword\n---\n";
+        let prose = parse(source, &Config::default());
+        for word in [
+            "plainword",
+            "quotedword",
+            "literalword",
+            "foldedword",
+            "laterword",
+        ] {
+            let offset = prose.text.find(word).unwrap();
+            assert_eq!(
+                &source[prose.source_range(offset..offset + word.len())],
+                word
+            );
+        }
+        for word in ["anchor", "str", "note", "mark"] {
+            assert!(!prose.text.contains(word), "{word}: {}", prose.text);
+        }
     }
 
     #[test]
